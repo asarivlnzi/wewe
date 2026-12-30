@@ -25,7 +25,7 @@ local SHOW_LOG_GUI = config.showLogGui ~= false
 local FPS_CAP = 30
 local DISABLE_AUDIO = true
 local MAX_LOG_LINES = 30
-local WORKER_VERSION = "vps-v5.3"
+local WORKER_VERSION = "vps-v5.4"
 local HTTP_MAX_ATTEMPTS = 3
 local HTTP_RETRY_BASE = 0.12
 local HTTP_TIMEOUT = 8
@@ -42,6 +42,7 @@ local PlayerGui = SHOW_LOG_GUI and Player:WaitForChild("PlayerGui", 8) or nil
 local CommunityRemote
 local clientId = nil
 local clientIdRequested = false
+local directLookupConfirmed = false
 local busyStreak = 0
 local lookupInterval = 0
 local nextLookupAt = 0
@@ -548,7 +549,8 @@ local function lookupOutfitOnce(code, expiresAt)
 		else
 			-- The original working worker omitted ClientId. Let the existing
 			-- server decide whether that legacy request is supported.
-			log("Client ID unavailable; trying the original outfit lookup")
+			-- A nil ID is supported by older game servers; the lookup below
+			-- determines whether this connection accepts it. It is not an import error.
 		end
 	end
 	local ready, failure = waitForLookupSlot(expiresAt)
@@ -557,7 +559,7 @@ local function lookupOutfitOnce(code, expiresAt)
 		return CommunityRemote:InvokeServer({ Action = "GetFromOutfitCode", OutfitCode = code, ClientId = clientId })
 	end, REMOTE_TIMEOUT, expiresAt)
 	if not ok then
-		if clientId == nil then clientIdRequested = false end
+		if clientId == nil and not directLookupConfirmed then clientIdRequested = false end
 		return nil, "lookup_unavailable"
 	end
 	if info == "OnCooldown" then
@@ -565,13 +567,16 @@ local function lookupOutfitOnce(code, expiresAt)
 		return nil, "rate_limited"
 	end
 	if typeof(info) ~= "table" then
-		if clientId == nil then clientIdRequested = false end
-		-- Both game clients distinguish a confirmed missing code (200) from
-		-- a failed backend lookup using the remote's second return value.
-		if lookupStatus ~= 200 then return nil, "lookup_unavailable" end
+		-- A confirmed missing code is an outfit result, not an initialization failure.
+		if lookupStatus ~= 200 then
+			if clientId == nil and not directLookupConfirmed then clientIdRequested = false end
+			return nil, "lookup_unavailable"
+		end
+		if clientId == nil then directLookupConfirmed = true end
 		lookupSucceeded()
 		return nil, "Outfit code was not found"
 	end
+	if clientId == nil then directLookupConfirmed = true end
 	lookupSucceeded()
 	if info.Hidden or info.Banned then return nil, "This outfit is unavailable" end
 	return info
@@ -677,6 +682,7 @@ local function queueFailureDelay(response)
 end
 
 local function pollOnce()
+	local claimStarted = os.clock()
 	-- Enable retries only after the endpoint confirms durable claim receipts.
 	-- The same nonce recovers the original lease after a lost HTTP response.
 	local reply, response = queuePost({
@@ -695,6 +701,8 @@ local function pollOnce()
 		return waitTime * (0.9 + math.random() * 0.2)
 	end
 	idleInterval = POLL_INTERVAL
+	local lookupStarted = os.clock()
+	local claimSeconds = lookupStarted - claimStarted
 	local lookupExpiresAt = job.expiresAt
 	if typeof(job.leaseExpiresAt) == "number" then
 		-- Reserve the complete HTTP retry budget before the server may reassign the job.
@@ -706,10 +714,12 @@ local function pollOnce()
 		and DateTime.now().UnixTimestampMillis < job.expiresAt then
 		result = {error = "The lookup deadline was reached. Another worker will retry.", retryable = true}
 	end
+	local saveStarted = os.clock()
 	local _, saved = queuePost({
 		action = "finish", requestId = job.requestId, position = job.position,
 		code = job.code, lease = job.lease, result = result,
 	}, HTTP_MAX_ATTEMPTS)
+	log(string.format("Claim %.2fs (includes idle wait), lookup %.2fs, save %.2fs", claimSeconds, saveStarted - lookupStarted, os.clock() - saveStarted))
 	if not responseOk(saved) then
 		log("Queue update unconfirmed for " .. job.code)
 		return queueFailureDelay(saved)
