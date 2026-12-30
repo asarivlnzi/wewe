@@ -25,7 +25,7 @@ local SHOW_LOG_GUI = config.showLogGui ~= false
 local FPS_CAP = 30
 local DISABLE_AUDIO = true
 local MAX_LOG_LINES = 30
-local WORKER_VERSION = "vps-v5.4"
+local WORKER_VERSION = "vps-v5.5"
 local HTTP_MAX_ATTEMPTS = 3
 local HTTP_RETRY_BASE = 0.12
 local HTTP_TIMEOUT = 8
@@ -295,10 +295,8 @@ local function performJsonRequest(method, url, body, extraHeaders, maxAttempts)
 				local ok, decoded = pcall(function()
 					return HttpService:JSONDecode(response.Body)
 				end)
-				return ok and decoded or nil, response
-			end
-
-			if status ~= 408 and status ~= 429 and status < 500 then
+				if ok and typeof(decoded) == "table" then return decoded, response end
+			elseif status ~= 408 and status ~= 429 and status < 500 then
 				break
 			end
 		end
@@ -665,11 +663,14 @@ local function processSingleOutfit(hexCode, requesterName, expiresAt, deferWhenB
 end
 
 local function queuePost(body, attempts)
+	body.workerId, body.workerVersion = WORKER_INSTANCE_ID, WORKER_VERSION
 	return performJsonRequest("POST", "https://outfity.lol/api/cac/agent", body,
 		{ Authorization = "Bearer " .. config.queueToken }, attempts)
 end
 
 local claimReceiptsSupported = false
+local finishNextSupported = false
+local nextJob = nil
 local idleInterval = POLL_INTERVAL
 local function queueFailureDelay(response)
 	local status = tonumber(response and response.StatusCode)
@@ -683,22 +684,25 @@ end
 
 local function pollOnce()
 	local claimStarted = os.clock()
-	-- Enable retries only after the endpoint confirms durable claim receipts.
-	-- The same nonce recovers the original lease after a lost HTTP response.
-	local reply, response = queuePost({
-		action = "claim", wait = true, claimId = HttpService:GenerateGUID(false),
-	}, claimReceiptsSupported and HTTP_MAX_ATTEMPTS or 1)
-	if not responseOk(response) or typeof(reply) ~= "table" then
-		log("Queue unavailable (HTTP " .. tostring(response and response.StatusCode or "network error") .. ")")
-		return queueFailureDelay(response)
-	end
-	claimReceiptsSupported = reply.claimReceipts == true
-	local job = reply.job
-	if typeof(job) ~= "table" then
-		if reply.waited == true then idleInterval = POLL_INTERVAL return 0 end
-		local waitTime = idleInterval
-		idleInterval = math.min(MAX_IDLE_INTERVAL, idleInterval * 1.5)
-		return waitTime * (0.9 + math.random() * 0.2)
+	local job = nextJob
+	nextJob = nil
+	if not job then
+		-- Retry only once the server confirms durable receipts; reuse this nonce.
+		local reply, response = queuePost({action = "claim", wait = true, claimId = HttpService:GenerateGUID(false)},
+			claimReceiptsSupported and HTTP_MAX_ATTEMPTS or 1)
+		if not responseOk(response) or typeof(reply) ~= "table" then
+			log("Queue unavailable (HTTP " .. tostring(response and response.StatusCode or "network error") .. ")")
+			return queueFailureDelay(response)
+		end
+		claimReceiptsSupported = reply.claimReceipts == true
+		finishNextSupported = reply.finishNext == true
+		job = reply.job
+		if typeof(job) ~= "table" then
+			if reply.waited == true then idleInterval = POLL_INTERVAL return 0 end
+			local waitTime = idleInterval
+			idleInterval = math.min(MAX_IDLE_INTERVAL, idleInterval * 1.5)
+			return waitTime * (0.9 + math.random() * 0.2)
+		end
 	end
 	idleInterval = POLL_INTERVAL
 	local lookupStarted = os.clock()
@@ -715,10 +719,14 @@ local function pollOnce()
 		result = {error = "The lookup deadline was reached. Another worker will retry.", retryable = true}
 	end
 	local saveStarted = os.clock()
-	local _, saved = queuePost({
+	local completion = {
 		action = "finish", requestId = job.requestId, position = job.position,
 		code = job.code, lease = job.lease, result = result,
-	}, HTTP_MAX_ATTEMPTS)
+	}
+	-- A throttled worker must back off without reserving more work.
+	if finishNextSupported and not result.retryable then completion.nextClaimId = HttpService:GenerateGUID(false) end
+	local reply, saved = queuePost(completion, HTTP_MAX_ATTEMPTS)
+	if responseOk(saved) and typeof(reply) == "table" and typeof(reply.job) == "table" then nextJob = reply.job end
 	log(string.format("Claim %.2fs (includes idle wait), lookup %.2fs, save %.2fs", claimSeconds, saveStarted - lookupStarted, os.clock() - saveStarted))
 	if not responseOk(saved) then
 		log("Queue update unconfirmed for " .. job.code)
